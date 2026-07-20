@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+# ──────────────────────────────────────────────────────────────
+# qtui — TUI for watching your SLURM jobs (UW Hyak)
+#
+#   Left pane   : your squeue jobs, colored by state (like `q`)
+#   Right top   : scontrol details for the selected job (like `sj`)
+#   Right bottom: live tail of the job's stdout / stderr log
+#
+# Keys:
+#   j/k or ↑/↓    select job            Tab or o   toggle stdout/stderr
+#   u/d PgUp/PgDn scroll log            g / G      log top / follow tail
+#   w             toggle line wrap      r          refresh now
+#   h/l or ←/→    horizontal scroll (when wrap is off)
+#   x             scancel selected job (asks y/N)
+#   q             quit
+#
+# All squeue/scontrol calls and log reads happen on a background
+# thread — the UI itself never blocks. Runs fine on the login node.
+# ──────────────────────────────────────────────────────────────
+import curses
+import getpass
+import locale
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+USER = getpass.getuser()
+REFRESH_SECS = 1.0
+TAIL_LINES = 1000
+TAIL_BYTES = 512 * 1024
+
+DETAIL_KEYS = (
+    "JobName", "JobState", "Reason", "Dependency", "RunTime", "TimeLimit",
+    "SubmitTime", "StartTime", "Partition", "NodeList", "NumCPUs",
+    "Restarts", "WorkDir", "Command", "StdOut", "StdErr",
+)
+
+STATE_SHORT = {
+    "RUNNING": "R", "PENDING": "PD", "COMPLETING": "CG", "COMPLETED": "CD",
+    "FAILED": "F", "CANCELLED": "CA", "TIMEOUT": "TO", "NODE_FAIL": "NF",
+    "OUT_OF_MEMORY": "OOM", "SUSPENDED": "S", "REQUEUED": "RQ",
+}
+
+
+def run_cmd(cmd, timeout=10):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=timeout)
+        return p.stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def get_jobs():
+    out = run_cmd(["squeue", "-u", USER, "-h",
+                   "-o", "%i|%P|%j|%T|%M|%l|%R"])
+    jobs = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) >= 7:
+            jobs.append({
+                "id": parts[0].strip(), "partition": parts[1].strip(),
+                "name": parts[2].strip(), "state": parts[3].strip(),
+                "time": parts[4].strip(), "limit": parts[5].strip(),
+                "where": parts[6].strip(),
+            })
+    order = {"RUNNING": 0, "COMPLETING": 0, "PENDING": 1}
+    jobs.sort(key=lambda j: (order.get(j["state"], 2), j["id"]))
+    return jobs
+
+
+def get_detail(jid):
+    out = run_cmd(["scontrol", "show", "job", "-o", jid])
+    d = {}
+    for key in DETAIL_KEYS:
+        m = re.search(r"\b" + key + r"=(\S+)", out)
+        if m and m.group(1) not in ("(null)", "N/A"):
+            d[key] = m.group(1)
+    m = re.search(r"\bAllocTRES=(\S+)", out) or re.search(r"\bTRES=(\S+)", out)
+    if m:
+        for part in m.group(1).split(","):
+            if part.startswith("mem="):
+                d["Memory"] = part[4:]
+            elif part.startswith("gres/gpu:"):
+                typ, _, n = part[len("gres/gpu:"):].partition("=")
+                d["GPU"] = "{}× {}".format(n, typ)
+            elif part.startswith("gres/gpu=") and "GPU" not in d:
+                d["GPU"] = part[len("gres/gpu="):] + "× gpu"
+    return d
+
+
+def tail_file(path, n=TAIL_LINES, max_bytes=TAIL_BYTES):
+    if not path:
+        return ["(no log path for this job)"]
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode("utf-8", "replace")
+        # Strip \r-progress-bar noise: keep only the final state of each line
+        lines = []
+        for raw in data.splitlines():
+            lines.append(raw.split("\r")[-1].expandtabs(4))
+        if size > max_bytes and lines:
+            lines = lines[1:]  # first line is probably truncated
+        return lines[-n:] if lines else ["(empty)"]
+    except OSError as e:
+        return ["({})".format(e)]
+
+
+def short_path(path, width):
+    if not path:
+        return ""
+    home = os.path.expanduser("~")
+    if path.startswith(home):
+        path = "~" + path[len(home):]
+    if len(path) > width:
+        path = "…" + path[-(width - 1):]
+    return path
+
+
+# ── UI ───────────────────────────────────────────────────────
+
+C_RUN, C_PEND, C_BAD, C_INFO, C_HDR, C_DIM = 1, 2, 3, 4, 5, 6
+
+
+def state_attr(state):
+    if state in ("RUNNING", "COMPLETING"):
+        return curses.color_pair(C_RUN)
+    if state == "PENDING":
+        return curses.color_pair(C_PEND)
+    if state in ("FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
+                 "OUT_OF_MEMORY"):
+        return curses.color_pair(C_BAD)
+    return curses.color_pair(C_INFO)
+
+
+def safe_add(scr, y, x, s, attr=0):
+    rows, cols = scr.getmaxyx()
+    if y < 0 or y >= rows or x >= cols:
+        return
+    try:
+        scr.addnstr(y, x, s, cols - x - 1, attr)
+    except curses.error:
+        pass
+
+
+class App(object):
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stop_ev = threading.Event()
+        self.force = False
+        # written by worker thread
+        self.jobs = []
+        self.jobs_loaded = False
+        self.details = {}        # jobid -> scontrol dict
+        self.details_time = {}   # jobid -> fetch timestamp
+        self.log_lines = []
+        self.log_path = None
+        # owned by UI thread
+        self.sel = 0
+        self.show_err = False
+        self.scroll = 0      # display rows up from bottom; 0 = follow tail
+        self.hscroll = 0
+        self.wrap = True
+        self.display_len = 0
+        self._wcache = (None, None)
+        self.status = ""
+
+    def selected(self):
+        if self.jobs and 0 <= self.sel < len(self.jobs):
+            return self.jobs[self.sel]
+        return None
+
+    def expected_log(self):
+        job = self.selected()
+        if not job:
+            return None
+        d = self.details.get(job["id"])
+        if d is None:
+            return None
+        return d.get("StdErr") if self.show_err else d.get("StdOut")
+
+    # ── background worker: all slow I/O lives here ──
+    def worker(self):
+        last_jobs = 0.0
+        while not self.stop_ev.is_set():
+            if self.force or time.time() - last_jobs >= REFRESH_SECS:
+                self.force = False
+                self.refresh_jobs()
+                last_jobs = time.time()
+            self.refresh_selected()
+            timeout = max(0.05, last_jobs + REFRESH_SECS - time.time())
+            self.wake.wait(timeout)
+            self.wake.clear()
+
+    def refresh_jobs(self):
+        jobs = get_jobs()
+        with self.lock:
+            prev = self.selected()
+            self.jobs = jobs
+            if prev:
+                for i, j in enumerate(jobs):
+                    if j["id"] == prev["id"]:
+                        self.sel = i
+                        break
+            if jobs:
+                self.sel = max(0, min(self.sel, len(jobs) - 1))
+            else:
+                self.sel = 0
+            self.jobs_loaded = True
+
+    def refresh_selected(self):
+        with self.lock:
+            job = self.selected()
+            show_err = self.show_err
+        if not job:
+            with self.lock:
+                self.log_lines, self.log_path = [], None
+            return
+        jid = job["id"]
+        d = self.details.get(jid)
+        if d is None or time.time() - self.details_time.get(jid, 0) \
+                >= REFRESH_SECS:
+            d = get_detail(jid)
+            with self.lock:
+                self.details[jid] = d
+                self.details_time[jid] = time.time()
+        path = d.get("StdErr") if show_err else d.get("StdOut")
+        lines = tail_file(path)
+        with self.lock:
+            cur = self.selected()
+            # selection/toggle changed mid-fetch: drop the stale result;
+            # the keypress already set self.wake so the worker re-runs
+            if not cur or cur["id"] != jid or self.show_err != show_err:
+                return
+            if path != self.log_path:
+                self.scroll = self.hscroll = 0
+            self.log_path = path
+            self.log_lines = lines
+
+    # ── drawing (UI thread; never blocks) ──
+    def draw(self, scr):
+        scr.erase()
+        rows, cols = scr.getmaxyx()
+        left_w = max(30, min(56, cols // 3))
+
+        hdr = " qtui — {}   {} job{}   [{}]".format(
+            USER, len(self.jobs), "" if len(self.jobs) == 1 else "s",
+            "stderr" if self.show_err else "stdout")
+        safe_add(scr, 0, 0, hdr.ljust(cols - 1), curses.color_pair(C_HDR))
+
+        for y in range(1, rows - 1):
+            safe_add(scr, y, left_w, "│", curses.color_pair(C_DIM))
+
+        self.draw_jobs(scr, 1, rows - 2, left_w)
+        det_h = self.draw_detail(scr, 1, left_w + 2, cols - left_w - 3)
+        self.draw_log(scr, 1 + det_h, rows - 2, left_w + 2, cols)
+
+        keys = (" j/k select  Tab out/err  u/d scroll  G follow  "
+                "w wrap  r refresh  x cancel  q quit")
+        if self.status:
+            keys = " " + self.status
+        safe_add(scr, rows - 1, 0, keys.ljust(cols - 1),
+                 curses.color_pair(C_HDR))
+        scr.refresh()
+
+    def draw_jobs(self, scr, top, bottom, width):
+        height = bottom - top + 1
+        if not self.jobs:
+            msg = "no jobs in queue" if self.jobs_loaded else "loading…"
+            safe_add(scr, top + 1, 1, msg, curses.color_pair(C_DIM))
+            return
+        first = max(0, min(self.sel - height // 2, len(self.jobs) - height))
+        for row, i in enumerate(range(first, min(len(self.jobs),
+                                                 first + height))):
+            j = self.jobs[i]
+            st = STATE_SHORT.get(j["state"], j["state"][:3])
+            line = "{:>9} {:<3} {:>9}  {}".format(
+                j["id"], st, j["time"], j["name"])
+            attr = state_attr(j["state"])
+            if i == self.sel:
+                attr |= curses.A_REVERSE
+                line = line.ljust(width)
+            safe_add(scr, top + row, 0, line[:width], attr)
+
+    def draw_detail(self, scr, top, x, width):
+        job = self.selected()
+        if not job:
+            return 1
+        d = self.details.get(job["id"], {})
+        dim = curses.color_pair(C_DIM)
+        state = d.get("JobState", job["state"])
+        reason = d.get("Reason", "")
+        pairs = [
+            ("Job", "{}  {}".format(job["id"], d.get("JobName", job["name"])),
+             0),
+            ("State", state + ("  ({})".format(reason)
+                               if reason and reason != "None" else ""),
+             state_attr(state)),
+            ("Where", "{} / {}".format(job["partition"],
+                                       d.get("NodeList", job["where"])), 0),
+            ("Time", "{} / {}   started {}".format(
+                d.get("RunTime", job["time"]),
+                d.get("TimeLimit", job["limit"]),
+                d.get("StartTime", "?")), 0),
+            ("Res", "{} cpu   {}   {}".format(
+                d.get("NumCPUs", "?"), d.get("Memory", "mem ?"),
+                d.get("GPU", "no gpu")), 0),
+        ]
+        if d.get("Dependency"):
+            pairs.append(("Deps", d["Dependency"], 0))
+        if d.get("Restarts", "0") != "0":
+            pairs.append(("Restarts", d["Restarts"] + "  (requeued)",
+                          curses.color_pair(C_PEND)))
+        pairs.append(("Out", short_path(d.get("StdOut", ""), width - 10),
+                      dim))
+        if d.get("StdErr") and d.get("StdErr") != d.get("StdOut"):
+            pairs.append(("Err", short_path(d.get("StdErr", ""), width - 10),
+                          dim))
+        for row, (label, val, attr) in enumerate(pairs):
+            safe_add(scr, top + row, x, "{:<9}".format(label + ":"), dim)
+            safe_add(scr, top + row, x + 9, val, attr)
+        sep_y = top + len(pairs)
+        safe_add(scr, sep_y, x - 1,
+                 "─" * (width + 1), curses.color_pair(C_DIM))
+        tab = " {} │ tail {}{} ".format(
+            "STDERR" if self.show_err else "STDOUT",
+            short_path(self.expected_log() or "", width - 30),
+            "" if self.scroll == 0 else "  [↑{}]".format(self.scroll))
+        safe_add(scr, sep_y, x + 1, tab, curses.A_BOLD)
+        return len(pairs) + 1
+
+    def wrapped(self, width):
+        key = (id(self.log_lines), width)
+        if self._wcache[0] == key:
+            return self._wcache[1]
+        out = []
+        for line in self.log_lines:
+            if len(line) <= width:
+                out.append(line)
+            else:
+                for i in range(0, len(line), width):
+                    out.append(line[i:i + width])
+        self._wcache = (key, out)
+        return out
+
+    def draw_log(self, scr, top, bottom, x, cols):
+        height = bottom - top + 1
+        if height <= 0:
+            return
+        job = self.selected()
+        expected = self.expected_log()
+        if job and expected is not None and expected != self.log_path:
+            safe_add(scr, top, x, "(loading…)", curses.color_pair(C_DIM))
+            return
+        width = cols - x - 1
+        lines = self.wrapped(width) if self.wrap else self.log_lines
+        self.display_len = len(lines)
+        self.scroll = min(self.scroll, max(0, len(lines) - 1))
+        end = len(lines) - self.scroll
+        start = max(0, end - height)
+        for row, line in enumerate(lines[start:end]):
+            chunk = line if self.wrap \
+                else line[self.hscroll:self.hscroll + width]
+            safe_add(scr, top + row, x, chunk)
+
+    # ── actions ──
+    def cancel_selected(self, scr):
+        job = self.selected()
+        if not job:
+            return
+        rows, cols = scr.getmaxyx()
+        prompt = " scancel {} ({})? type y to confirm ".format(
+            job["id"], job["name"][:40])
+        safe_add(scr, rows - 1, 0, prompt.ljust(cols - 1),
+                 curses.color_pair(C_BAD) | curses.A_REVERSE)
+        scr.refresh()
+        scr.timeout(-1)
+        ch = scr.getch()
+        scr.timeout(50)
+        if ch in (ord("y"), ord("Y")):
+            run_cmd(["scancel", job["id"]])
+            self.status = "sent scancel {}".format(job["id"])
+            self.force = True
+            self.wake.set()
+        else:
+            self.status = "cancel aborted"
+
+    def loop(self, scr):
+        curses.use_default_colors()
+        for pair, fg in ((C_RUN, curses.COLOR_GREEN),
+                         (C_PEND, curses.COLOR_YELLOW),
+                         (C_BAD, curses.COLOR_RED),
+                         (C_INFO, curses.COLOR_CYAN),
+                         (C_DIM, curses.COLOR_BLUE)):
+            curses.init_pair(pair, fg, -1)
+        curses.init_pair(C_HDR, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.timeout(50)
+
+        threading.Thread(target=self.worker, daemon=True).start()
+        while True:
+            self.draw(scr)
+            ch = scr.getch()
+            if ch == -1:
+                continue
+            self.status = ""
+            page = max(1, scr.getmaxyx()[0] - 16)
+            max_scroll = max(0, self.display_len - 1)
+
+            if ch in (ord("q"), 27):
+                self.stop_ev.set()
+                self.wake.set()
+                return
+            elif ch in (ord("j"), curses.KEY_DOWN):
+                with self.lock:
+                    if self.sel < len(self.jobs) - 1:
+                        self.sel += 1
+                self.wake.set()
+            elif ch in (ord("k"), curses.KEY_UP):
+                with self.lock:
+                    if self.sel > 0:
+                        self.sel -= 1
+                self.wake.set()
+            elif ch in (ord("\t"), ord("o"), ord("e")):
+                with self.lock:
+                    self.show_err = not self.show_err
+                self.wake.set()
+            elif ch in (ord("u"), curses.KEY_PPAGE):
+                self.scroll = min(max_scroll, self.scroll + page)
+            elif ch in (ord("d"), curses.KEY_NPAGE):
+                self.scroll = max(0, self.scroll - page)
+            elif ch == ord("g"):
+                self.scroll = max_scroll
+            elif ch == ord("G"):
+                self.scroll = 0
+            elif ch == ord("w"):
+                self.wrap = not self.wrap
+                self.hscroll = 0
+                self.scroll = 0
+                self.status = "wrap {}".format("on" if self.wrap else "off")
+            elif ch in (ord("l"), curses.KEY_RIGHT):
+                if not self.wrap:
+                    self.hscroll += 20
+            elif ch in (ord("h"), curses.KEY_LEFT):
+                if not self.wrap:
+                    self.hscroll = max(0, self.hscroll - 20)
+            elif ch == ord("r"):
+                self.force = True
+                self.wake.set()
+            elif ch == ord("x"):
+                self.cancel_selected(scr)
+            elif ch == curses.KEY_RESIZE:
+                pass
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__ or "")
+        print("qtui: TUI over squeue/scontrol + log tails. Keys: "
+              "j/k select, Tab out/err, u/d scroll, G follow, "
+              "r refresh, x cancel, q quit.")
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "--plain":
+        for j in get_jobs():
+            print(j)
+            d = get_detail(j["id"])
+            for k in sorted(d):
+                print("   {:<10} {}".format(k, d[k]))
+            lines = tail_file(d.get("StdOut"))
+            print("   tail: {}".format(lines[-1] if lines else ""))
+        return
+    locale.setlocale(locale.LC_ALL, "")
+    app = App()
+    curses.wrapper(app.loop)
+
+
+if __name__ == "__main__":
+    main()
