@@ -2,8 +2,9 @@
 # ──────────────────────────────────────────────────────────────
 # qtui — TUI for watching your SLURM jobs (UW Hyak)
 #
-#   Left pane   : your squeue jobs, colored by state (like `q`)
-#   Right top   : scontrol details for the selected job (like `sj`)
+#   Left pane   : your squeue jobs, colored by state (like `q`),
+#                 plus jobs that finished recently (sacct, dimmed)
+#   Right top   : scontrol/sacct details for the selected job (like `sj`)
 #   Right bottom: live tail of the job's stdout / stderr log
 #
 # Keys:
@@ -11,8 +12,15 @@
 #   u/d PgUp/PgDn scroll log            g / G      log top / follow tail
 #   w             toggle line wrap      r          refresh now
 #   h/l or ←/→    horizontal scroll (when wrap is off)
+#   p             toggle progress-line squash (collapse repeated
+#                 progress/loss lines into the last one, shown as [×N])
+#   f             show/hide recently-finished jobs
 #   x             scancel selected job (asks y/N)
 #   q             quit
+#
+# Flags:
+#   --done 6h     how far back to list finished jobs (default 24h; 0 = off;
+#                 units s/m/h/d/w, bare number = minutes)
 #
 # All squeue/scontrol calls and log reads happen on a background
 # thread — the UI itself never blocks. Runs fine on the login node.
@@ -29,8 +37,12 @@ import time
 
 USER = getpass.getuser()
 REFRESH_SECS = 1.0
-TAIL_LINES = 1000
+DONE_REFRESH_SECS = 15.0     # how often to re-poll sacct for finished jobs
+DONE_WINDOW_DEFAULT = "24h"  # show jobs that ended within this window
+TAIL_LINES = 1500            # log lines kept from the end of the file
 TAIL_BYTES = 512 * 1024
+HEAD_LINES = 600             # log lines kept from the start of the file
+HEAD_BYTES = 128 * 1024
 
 DETAIL_KEYS = (
     "JobName", "JobState", "Reason", "Dependency", "RunTime", "TimeLimit",
@@ -42,7 +54,20 @@ STATE_SHORT = {
     "RUNNING": "R", "PENDING": "PD", "COMPLETING": "CG", "COMPLETED": "CD",
     "FAILED": "F", "CANCELLED": "CA", "TIMEOUT": "TO", "NODE_FAIL": "NF",
     "OUT_OF_MEMORY": "OOM", "SUSPENDED": "S", "REQUEUED": "RQ",
+    "PREEMPTED": "PR", "BOOT_FAIL": "BF", "DEADLINE": "DL",
 }
+
+# sacct states that mean "still in the queue" — everything else is terminal
+ACTIVE_STATES = ("RUNNING", "PENDING", "REQUEUED", "SUSPENDED",
+                 "COMPLETING", "RESIZING")
+
+
+def parse_duration(s):
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([smhdw]?)$", s.strip().lower())
+    if not m:
+        raise ValueError("bad duration {!r} (try 30m, 2h, 1d)".format(s))
+    mult = {"": 60, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    return float(m.group(1)) * mult[m.group(2)]
 
 
 def run_cmd(cmd, timeout=10):
@@ -72,6 +97,30 @@ def get_jobs():
     return jobs
 
 
+def get_finished(window_secs):
+    out = run_cmd(["sacct", "-u", USER, "-X", "-n", "-P",
+                   "-S", "now-{}".format(int(window_secs)),
+                   "-o", "JobID,Partition,JobName%120,State%40,"
+                         "Elapsed,Timelimit,End,NodeList%60"])
+    jobs = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 8:
+            continue
+        state = parts[3].split()[0].strip() if parts[3].strip() else ""
+        if not state or state in ACTIVE_STATES:
+            continue
+        jobs.append({
+            "id": parts[0].strip(), "partition": parts[1].strip(),
+            "name": parts[2].strip(), "state": state,
+            "time": parts[4].strip(), "limit": parts[5].strip(),
+            "end": parts[6].strip(), "where": parts[7].strip(),
+            "finished": True,
+        })
+    jobs.sort(key=lambda j: j["end"], reverse=True)
+    return jobs
+
+
 def get_detail(jid):
     out = run_cmd(["scontrol", "show", "job", "-o", jid])
     d = {}
@@ -79,6 +128,14 @@ def get_detail(jid):
         m = re.search(r"\b" + key + r"=(\S+)", out)
         if m and m.group(1) not in ("(null)", "N/A"):
             d[key] = m.group(1)
+    # Command/SubmitLine may contain spaces (script args), so they can't use
+    # the \S+ pattern above; scontrol orders them Command, SubmitLine, WorkDir
+    m = re.search(r"\bCommand=(.*?)\s+(?:SubmitLine=|WorkDir=)", out)
+    if m and m.group(1) not in ("(null)", "N/A"):
+        d["Command"] = m.group(1)
+    m = re.search(r"\bSubmitLine=(.*?)\s+WorkDir=", out)
+    if m and m.group(1) not in ("(null)", "N/A", ""):
+        d["SubmitLine"] = m.group(1)
     m = re.search(r"\bAllocTRES=(\S+)", out) or re.search(r"\bTRES=(\S+)", out)
     if m:
         for part in m.group(1).split(","):
@@ -92,24 +149,193 @@ def get_detail(jid):
     return d
 
 
-def tail_file(path, n=TAIL_LINES, max_bytes=TAIL_BYTES):
+def get_detail_sacct(jid):
+    """Detail dict for a job scontrol no longer knows about."""
+    out = run_cmd(["sacct", "-j", jid, "-X", "-n", "-P",
+                   "-o", "JobIDRaw,JobName%200,State%40,Elapsed,Timelimit,"
+                         "Submit,Start,End,ExitCode,NodeList%60,"
+                         "AllocTRES%200,WorkDir%400,SubmitLine%600"])
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 13:
+            continue
+        parts = parts[:12] + ["|".join(parts[12:])]  # SubmitLine may hold |
+        keys = ("JobIDRaw", "JobName", "JobState", "RunTime", "TimeLimit",
+                "SubmitTime", "StartTime", "End", "ExitCode", "NodeList",
+                None, "WorkDir", "SubmitLine")
+        d = {}
+        for k, v in zip(keys, parts):
+            v = v.strip()
+            if k and v and v not in ("Unknown", "None", "(null)",
+                                     "None assigned"):
+                d[k] = v
+        if "JobState" in d:
+            d["JobState"] = d["JobState"].split()[0]
+        for part in parts[10].split(","):
+            if part.startswith("mem="):
+                d["Memory"] = part[4:]
+            elif part.startswith("cpu="):
+                d["NumCPUs"] = part[4:]
+            elif part.startswith("gres/gpu:"):
+                typ, _, n = part[len("gres/gpu:"):].partition("=")
+                d["GPU"] = "{}× {}".format(n, typ)
+            elif part.startswith("gres/gpu=") and "GPU" not in d:
+                d["GPU"] = part[len("gres/gpu="):] + "× gpu"
+        return d
+    return {}
+
+
+OUT_OPT_RE = re.compile(r"(?<![\w-])(?:--output|-o)(?:=|\s+)(\S+)")
+ERR_OPT_RE = re.compile(r"(?<![\w-])(?:--error|-e)(?:=|\s+)(\S+)")
+
+
+def guess_logs(jid, d):
+    """Reconstruct StdOut/StdErr paths once scontrol has forgotten the job:
+    parse #SBATCH -o/-e from the batch script (sacct -B) and the submit
+    line, expand %j/%x/%u/%A/%a/%N, resolve against WorkDir."""
+    o = e = None
+    script = run_cmd(["sacct", "-j", jid, "-B"])
+    for line in script.splitlines():
+        s = line.strip()
+        if not s.startswith("#SBATCH"):
+            continue
+        m = OUT_OPT_RE.search(s)
+        if m:
+            o = m.group(1).strip("'\"")
+        m = ERR_OPT_RE.search(s)
+        if m:
+            e = m.group(1).strip("'\"")
+    sub = d.get("SubmitLine", "")
+    m = OUT_OPT_RE.search(sub)
+    if m:
+        o = m.group(1).strip("'\"")
+    m = ERR_OPT_RE.search(sub)
+    if m:
+        e = m.group(1).strip("'\"")
+    base, _, task = jid.partition("_")
+    if o is None:
+        o = "slurm-%A_%a.out" if task else "slurm-%j.out"
+    raw = d.get("JobIDRaw", base)
+    node = d.get("NodeList", "").split(",")[0]
+
+    def expand(pat):
+        def rep(m):
+            return {"%": "%", "j": raw, "x": d.get("JobName", ""),
+                    "u": USER, "A": base, "a": task,
+                    "N": node}.get(m.group(1), m.group(0))
+        p = re.sub(r"%([%jxuAaN])", rep, pat)
+        if not os.path.isabs(p) and d.get("WorkDir"):
+            p = os.path.join(d["WorkDir"], p)
+        return p
+
+    o = expand(o)
+    return o, (expand(e) if e else o)
+
+
+def get_submit_line(jid):
+    out = run_cmd(["sacct", "-j", jid, "-n", "-X", "-P",
+                   "--format=SubmitLine%600"])
+    for line in out.splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+# Progress-line squashing: runs of 3+ consecutive lines that are identical
+# once you ignore numbers / bar glyphs (tqdm, per-step loss prints, download
+# bars) collapse into their first and last line, the latter tagged [×N].
+_SQUASH_NUM = re.compile(r"\d+")
+_SQUASH_BAR = re.compile(r"[▏▎▍▌▋▊▉█▁▂▃▄▅▆▇░▒▓━╸╺=#*.·%|/\\-]+")
+_SQUASH_WS = re.compile(r"\s+")
+
+
+def _squash_sig(line):
+    s = _SQUASH_NUM.sub("0", line)
+    s = _SQUASH_BAR.sub("", s)
+    return _SQUASH_WS.sub(" ", s).strip()
+
+
+def _squash(lines):
+    out, prev, run = [], None, 0
+    for ln in lines:
+        sig = _squash_sig(ln)
+        if out and sig == prev:
+            run += 1
+            if run == 2:
+                out.append(ln)   # keep the run's 2nd line for now…
+            else:
+                out[-1] = ln     # …then let later lines overwrite it
+        else:
+            if run > 2:
+                out[-1] += "  [×{}]".format(run - 1)
+            out.append(ln)
+            run = 1
+        prev = sig
+    if run > 2:
+        out[-1] += "  [×{}]".format(run - 1)
+    return out
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "{:.0f} {}".format(n, unit) if unit == "B" \
+                else "{:.1f} {}".format(n, unit)
+        n /= 1024.0
+
+
+def _log_lines(data, drop_first=False, drop_last=False):
+    # keep only the final state of \r-progress-bar lines
+    lines = [raw.split("\r")[-1].expandtabs(4)
+             for raw in data.decode("utf-8", "replace").splitlines()]
+    if drop_first and lines:
+        lines = lines[1:]  # probably a partial line
+    if drop_last and lines:
+        lines = lines[:-1]
+    return lines
+
+
+def _gap(msg):
+    return "────── ✂ {} ──────".format(msg)
+
+
+def tail_file(path, squash_on=True):
+    """Head + tail of the log (middle elided with a marker), so scrolling
+    up really reaches the top of the file."""
     if not path:
         return ["(no log path for this job)"]
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - max_bytes))
-            data = f.read().decode("utf-8", "replace")
-        # Strip \r-progress-bar noise: keep only the final state of each line
-        lines = []
-        for raw in data.splitlines():
-            lines.append(raw.split("\r")[-1].expandtabs(4))
-        if size > max_bytes and lines:
-            lines = lines[1:]  # first line is probably truncated
-        return lines[-n:] if lines else ["(empty)"]
+            f.seek(0)
+            if size <= HEAD_BYTES + TAIL_BYTES:
+                head, tail, gap = f.read(), None, 0
+            else:
+                head = f.read(HEAD_BYTES)
+                f.seek(size - TAIL_BYTES)
+                tail = f.read()
+                gap = size - HEAD_BYTES - TAIL_BYTES
     except OSError as e:
         return ["({})".format(e)]
+    if tail is None:
+        lines = _log_lines(head)
+        if squash_on:
+            lines = _squash(lines)
+        if len(lines) > HEAD_LINES + TAIL_LINES:
+            hidden = len(lines) - HEAD_LINES - TAIL_LINES
+            lines = lines[:HEAD_LINES] + \
+                [_gap("{} lines skipped".format(hidden))] + \
+                lines[-TAIL_LINES:]
+        return lines if lines else ["(empty)"]
+    head_l = _log_lines(head, drop_last=True)
+    tail_l = _log_lines(tail, drop_first=True)
+    if squash_on:
+        head_l, tail_l = _squash(head_l), _squash(tail_l)
+    return head_l[:HEAD_LINES] + \
+        [_gap("~{} skipped".format(human_size(gap)))] + \
+        tail_l[-TAIL_LINES:]
 
 
 def short_path(path, width):
@@ -134,7 +360,7 @@ def state_attr(state):
     if state == "PENDING":
         return curses.color_pair(C_PEND)
     if state in ("FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
-                 "OUT_OF_MEMORY"):
+                 "OUT_OF_MEMORY", "PREEMPTED", "BOOT_FAIL", "DEADLINE"):
         return curses.color_pair(C_BAD)
     return curses.color_pair(C_INFO)
 
@@ -150,25 +376,36 @@ def safe_add(scr, y, x, s, attr=0):
 
 
 class App(object):
-    def __init__(self):
+    def __init__(self, done_window=7200.0):
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop_ev = threading.Event()
         self.force = False
+        self.done_window = done_window   # secs of finished-job history; 0=off
+        self.show_done = True
+        # worker-thread-only state
+        self.done_jobs_raw = []
+        self.last_done = 0.0
+        self.force_done = False
+        self.active_ids = set()
         # written by worker thread
         self.jobs = []
         self.jobs_loaded = False
-        self.details = {}        # jobid -> scontrol dict
+        self.details = {}        # jobid -> scontrol/sacct dict
         self.details_time = {}   # jobid -> fetch timestamp
+        self.details_final = set()  # finished jobs whose details won't change
+        self.submit_lines = {}   # jobid -> sacct SubmitLine (fetched once)
         self.log_lines = []
         self.log_path = None
         # owned by UI thread
         self.sel = 0
         self.show_err = False
+        self.squash = True   # collapse repeated progress-y log lines
         self.scroll = 0      # display rows up from bottom; 0 = follow tail
         self.hscroll = 0
         self.wrap = True
         self.display_len = 0
+        self.log_height = 1
         self._wcache = (None, None)
         self.status = ""
 
@@ -200,7 +437,21 @@ class App(object):
             self.wake.clear()
 
     def refresh_jobs(self):
-        jobs = get_jobs()
+        active = get_jobs()
+        ids = set(j["id"] for j in active)
+        now = time.time()
+        # sacct is polled far less often than squeue; a change in the squeue
+        # id set (job finished/appeared) triggers an immediate re-poll so a
+        # job that just ended shows up in the finished section right away
+        if self.done_window > 0 and (self.force_done or ids != self.active_ids
+                                     or now - self.last_done
+                                     >= DONE_REFRESH_SECS):
+            self.force_done = False
+            self.done_jobs_raw = get_finished(self.done_window)
+            self.last_done = now
+        self.active_ids = ids
+        done = [j for j in self.done_jobs_raw if j["id"] not in ids]
+        jobs = active + (done if self.show_done else [])
         with self.lock:
             prev = self.selected()
             self.jobs = jobs
@@ -219,25 +470,61 @@ class App(object):
         with self.lock:
             job = self.selected()
             show_err = self.show_err
+            squash = self.squash
         if not job:
             with self.lock:
                 self.log_lines, self.log_path = [], None
             return
         jid = job["id"]
         d = self.details.get(jid)
-        if d is None or time.time() - self.details_time.get(jid, 0) \
+        if job.get("finished"):
+            # terminal job: fetch once (sacct + whatever scontrol still
+            # remembers + log-path reconstruction), then never again
+            stale = d is None or d.get("JobState") in ACTIVE_STATES
+            if jid not in self.details_final and (
+                    stale or time.time() - self.details_time.get(jid, 0)
+                    >= DONE_REFRESH_SECS):
+                ds = get_detail_sacct(jid)
+                merged = dict(ds)
+                for k, v in get_detail(jid).items():
+                    merged.setdefault(k, v)
+                # keep log paths learned while the job was still running
+                for k in ("StdOut", "StdErr", "Command"):
+                    if k not in merged and d and k in d:
+                        merged[k] = d[k]
+                if "StdOut" not in merged:
+                    merged["StdOut"], merged["StdErr"] = \
+                        guess_logs(jid, merged)
+                d = merged
+                with self.lock:
+                    self.details[jid] = d
+                    self.details_time[jid] = time.time()
+                    if d.get("SubmitLine"):
+                        self.submit_lines.setdefault(jid, d["SubmitLine"])
+                    # sacct may lag right after a job ends; retry until it
+                    # reports a terminal state
+                    if ds.get("JobState"):
+                        self.details_final.add(jid)
+        elif d is None or time.time() - self.details_time.get(jid, 0) \
                 >= REFRESH_SECS:
             d = get_detail(jid)
             with self.lock:
                 self.details[jid] = d
                 self.details_time[jid] = time.time()
+        if jid not in self.submit_lines and d is not None:
+            sub = d.get("SubmitLine") or get_submit_line(jid)
+            with self.lock:
+                self.submit_lines[jid] = sub
+        if d is None:
+            d = {}
         path = d.get("StdErr") if show_err else d.get("StdOut")
-        lines = tail_file(path)
+        lines = tail_file(path, squash_on=squash)
         with self.lock:
             cur = self.selected()
             # selection/toggle changed mid-fetch: drop the stale result;
             # the keypress already set self.wake so the worker re-runs
-            if not cur or cur["id"] != jid or self.show_err != show_err:
+            if not cur or cur["id"] != jid or self.show_err != show_err \
+                    or self.squash != squash:
                 return
             if path != self.log_path:
                 self.scroll = self.hscroll = 0
@@ -250,9 +537,13 @@ class App(object):
         rows, cols = scr.getmaxyx()
         left_w = max(30, min(56, cols // 3))
 
-        hdr = " qtui — {}   {} job{}   [{}]".format(
-            USER, len(self.jobs), "" if len(self.jobs) == 1 else "s",
-            "stderr" if self.show_err else "stdout")
+        n_done = sum(1 for j in self.jobs if j.get("finished"))
+        n_act = len(self.jobs) - n_done
+        hdr = " qtui — {}   {} job{}".format(
+            USER, n_act, "" if n_act == 1 else "s")
+        if n_done:
+            hdr += " + {} done".format(n_done)
+        hdr += "   [{}]".format("stderr" if self.show_err else "stdout")
         safe_add(scr, 0, 0, hdr.ljust(cols - 1), curses.color_pair(C_HDR))
 
         for y in range(1, rows - 1):
@@ -262,8 +553,8 @@ class App(object):
         det_h = self.draw_detail(scr, 1, left_w + 2, cols - left_w - 3)
         self.draw_log(scr, 1 + det_h, rows - 2, left_w + 2, cols)
 
-        keys = (" j/k select  Tab out/err  u/d scroll  G follow  "
-                "w wrap  r refresh  x cancel  q quit")
+        keys = (" j/k select  Tab out/err  u/d scroll  g/G top/follow  "
+                "w wrap  p squash  f done  r refresh  x cancel  q quit")
         if self.status:
             keys = " " + self.status
         safe_add(scr, rows - 1, 0, keys.ljust(cols - 1),
@@ -272,22 +563,34 @@ class App(object):
 
     def draw_jobs(self, scr, top, bottom, width):
         height = bottom - top + 1
-        if not self.jobs:
+        jobs = self.jobs
+        if not jobs:
             msg = "no jobs in queue" if self.jobs_loaded else "loading…"
             safe_add(scr, top + 1, 1, msg, curses.color_pair(C_DIM))
             return
-        first = max(0, min(self.sel - height // 2, len(self.jobs) - height))
-        for row, i in enumerate(range(first, min(len(self.jobs),
-                                                 first + height))):
-            j = self.jobs[i]
+        n_active = sum(1 for j in jobs if not j.get("finished"))
+        sep = n_active < len(jobs)  # draw a rule before the finished section
+        total = len(jobs) + (1 if sep else 0)
+        sel_row = self.sel + (1 if sep and self.sel >= n_active else 0)
+        first = max(0, min(sel_row - height // 2, total - height))
+        for r in range(first, min(total, first + height)):
+            y = top + r - first
+            if sep and r == n_active:
+                safe_add(scr, y, 0, ("─ finished " + "─" * width)[:width],
+                         curses.color_pair(C_DIM))
+                continue
+            i = r - (1 if sep and r > n_active else 0)
+            j = jobs[i]
             st = STATE_SHORT.get(j["state"], j["state"][:3])
             line = "{:>9} {:<3} {:>9}  {}".format(
                 j["id"], st, j["time"], j["name"])
             attr = state_attr(j["state"])
+            if j.get("finished"):
+                attr |= curses.A_DIM
             if i == self.sel:
                 attr |= curses.A_REVERSE
                 line = line.ljust(width)
-            safe_add(scr, top + row, 0, line[:width], attr)
+            safe_add(scr, y, 0, line[:width], attr)
 
     def draw_detail(self, scr, top, x, width):
         job = self.selected()
@@ -313,18 +616,33 @@ class App(object):
                 d.get("NumCPUs", "?"), d.get("Memory", "mem ?"),
                 d.get("GPU", "no gpu")), 0),
         ]
+        if d.get("End"):
+            pairs.insert(4, ("Ended", d["End"].replace("T", " ") + (
+                "   exit {}".format(d["ExitCode"])
+                if d.get("ExitCode") else ""), state_attr(state)))
         if d.get("Dependency"):
             pairs.append(("Deps", d["Dependency"], 0))
         if d.get("Restarts", "0") != "0":
             pairs.append(("Restarts", d["Restarts"] + "  (requeued)",
                           curses.color_pair(C_PEND)))
+        if d.get("Command"):
+            pairs.append(("Cmd", short_path(d["Command"], width - 10), 0))
+        sub = self.submit_lines.get(job["id"])
+        if sub:
+            w = max(1, width - 10)
+            chunks = [sub[i:i + w] for i in range(0, len(sub), w)][:4]
+            if len(sub) > 4 * w:
+                chunks[-1] = chunks[-1][:-1] + "…"
+            for k, chunk in enumerate(chunks):
+                pairs.append(("Submit" if k == 0 else "", chunk, 0))
         pairs.append(("Out", short_path(d.get("StdOut", ""), width - 10),
                       dim))
         if d.get("StdErr") and d.get("StdErr") != d.get("StdOut"):
             pairs.append(("Err", short_path(d.get("StdErr", ""), width - 10),
                           dim))
         for row, (label, val, attr) in enumerate(pairs):
-            safe_add(scr, top + row, x, "{:<9}".format(label + ":"), dim)
+            if label:
+                safe_add(scr, top + row, x, "{:<9}".format(label + ":"), dim)
             safe_add(scr, top + row, x + 9, val, attr)
         sep_y = top + len(pairs)
         safe_add(scr, sep_y, x - 1,
@@ -362,7 +680,8 @@ class App(object):
         width = cols - x - 1
         lines = self.wrapped(width) if self.wrap else self.log_lines
         self.display_len = len(lines)
-        self.scroll = min(self.scroll, max(0, len(lines) - 1))
+        self.log_height = height
+        self.scroll = min(self.scroll, max(0, len(lines) - height))
         end = len(lines) - self.scroll
         start = max(0, end - height)
         for row, line in enumerate(lines[start:end]):
@@ -374,6 +693,9 @@ class App(object):
     def cancel_selected(self, scr):
         job = self.selected()
         if not job:
+            return
+        if job.get("finished"):
+            self.status = "job {} already finished".format(job["id"])
             return
         rows, cols = scr.getmaxyx()
         prompt = " scancel {} ({})? type y to confirm ".format(
@@ -415,7 +737,7 @@ class App(object):
                 continue
             self.status = ""
             page = max(1, scr.getmaxyx()[0] - 16)
-            max_scroll = max(0, self.display_len - 1)
+            max_scroll = max(0, self.display_len - self.log_height)
 
             if ch in (ord("q"), 27):
                 self.stop_ev.set()
@@ -454,8 +776,22 @@ class App(object):
             elif ch in (ord("h"), curses.KEY_LEFT):
                 if not self.wrap:
                     self.hscroll = max(0, self.hscroll - 20)
+            elif ch == ord("p"):
+                with self.lock:
+                    self.squash = not self.squash
+                self.status = "progress-line squash {}".format(
+                    "on" if self.squash else "off (raw log)")
+                self.wake.set()
+            elif ch == ord("f"):
+                with self.lock:
+                    self.show_done = not self.show_done
+                self.status = "finished jobs {}".format(
+                    "shown" if self.show_done else "hidden")
+                self.force = True
+                self.wake.set()
             elif ch == ord("r"):
                 self.force = True
+                self.force_done = True
                 self.wake.set()
             elif ch == ord("x"):
                 self.cancel_selected(scr)
@@ -464,13 +800,34 @@ class App(object):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+    args = sys.argv[1:]
+    done_secs = parse_duration(DONE_WINDOW_DEFAULT)
+    rest = []
+    i = 0
+    try:
+        while i < len(args):
+            a = args[i]
+            if a == "--done" and i + 1 < len(args):
+                done_secs = parse_duration(args[i + 1])
+                i += 2
+            elif a.startswith("--done="):
+                done_secs = parse_duration(a[len("--done="):])
+                i += 1
+            else:
+                rest.append(a)
+                i += 1
+    except ValueError as e:
+        sys.exit("qtui: {}".format(e))
+    if rest and rest[0] in ("-h", "--help"):
         print(__doc__ or "")
-        print("qtui: TUI over squeue/scontrol + log tails. Keys: "
-              "j/k select, Tab out/err, u/d scroll, G follow, "
-              "r refresh, x cancel, q quit.")
+        print("qtui: TUI over squeue/scontrol/sacct + log tails. Keys: "
+              "j/k select, Tab out/err, u/d scroll, g/G top/follow, "
+              "p squash, f done, r refresh, x cancel, q quit.\n"
+              "  --done DUR   also list jobs that finished within DUR "
+              "(default {}; 0 disables; units s/m/h/d/w, bare = minutes)"
+              .format(DONE_WINDOW_DEFAULT))
         return
-    if len(sys.argv) > 1 and sys.argv[1] == "--plain":
+    if rest and rest[0] == "--plain":
         for j in get_jobs():
             print(j)
             d = get_detail(j["id"])
@@ -478,9 +835,11 @@ def main():
                 print("   {:<10} {}".format(k, d[k]))
             lines = tail_file(d.get("StdOut"))
             print("   tail: {}".format(lines[-1] if lines else ""))
+        for j in get_finished(done_secs) if done_secs else []:
+            print(j)
         return
     locale.setlocale(locale.LC_ALL, "")
-    app = App()
+    app = App(done_secs)
     curses.wrapper(app.loop)
 
 
